@@ -1,11 +1,19 @@
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
+import jwt
 from fastapi.testclient import TestClient
 from pwdlib.hashers.bcrypt import BcryptHasher
 from sqlmodel import Session
 
+from app.core import security
 from app.core.config import settings
-from app.core.security import get_password_hash, verify_password
+from app.core.security import (
+    create_access_token,
+    get_password_hash,
+    password_fingerprint,
+    verify_password,
+)
 from app.crud import create_user
 from app.models import User, UserCreate
 from app.utils import generate_password_reset_token
@@ -92,7 +100,9 @@ def test_reset_password(client: TestClient, db: Session) -> None:
         is_superuser=False,
     )
     user = create_user(session=db, user_create=user_create)
-    token = generate_password_reset_token(email=email)
+    token = generate_password_reset_token(
+        email=email, hashed_password=user.hashed_password
+    )
     headers = user_authentication_headers(client=client, email=email, password=password)
     data = {"new_password": new_password, "token": token}
 
@@ -189,3 +199,169 @@ def test_login_with_argon2_password_keeps_hash(client: TestClient, db: Session) 
 
     assert user.hashed_password == original_hash
     assert user.hashed_password.startswith("$argon2")
+
+
+def _create_user(db: Session) -> tuple[User, str]:
+    password = random_lower_string()
+    user = create_user(
+        session=db,
+        user_create=UserCreate(email=random_email(), password=password),
+    )
+    return user, password
+
+
+def _reset(client: TestClient, token: str, new_password: str) -> int:
+    r = client.post(
+        f"{settings.API_V1_STR}/reset-password/",
+        json={"new_password": new_password, "token": token},
+    )
+    return r.status_code
+
+
+def _forge_reset_token(user: User, **overrides: object) -> str:
+    """Reset token signed with the derived key; claims can be overridden."""
+    now = datetime.now(UTC)
+    claims: dict[str, object] = {
+        "exp": now + timedelta(hours=1),
+        "nbf": now - timedelta(seconds=5),
+        "sub": user.email,
+        "typ": security.RESET_TOKEN_TYPE,
+        "aud": security.RESET_TOKEN_AUDIENCE,
+        "pwd": password_fingerprint(user.hashed_password),
+    }
+    claims.update(overrides)
+    claims = {k: v for k, v in claims.items() if v is not None}
+    return jwt.encode(claims, security.derive_reset_key(), algorithm="HS256")
+
+
+def test_reset_token_sanity_forged_valid(client: TestClient, db: Session) -> None:
+    # The forging helper must produce a token the endpoint accepts, so the
+    # rejection tests below fail only because of the overridden claim.
+    user, _ = _create_user(db)
+    assert _reset(client, _forge_reset_token(user), random_lower_string()) == 200
+
+
+def test_reset_token_single_use(client: TestClient, db: Session) -> None:
+    user, _ = _create_user(db)
+    token = generate_password_reset_token(
+        email=user.email, hashed_password=user.hashed_password
+    )
+    first = random_lower_string()
+    assert _reset(client, token, first) == 200
+    assert _reset(client, token, random_lower_string()) == 400
+
+    db.refresh(user)
+    assert verify_password(first, user.hashed_password)[0]
+
+
+def test_reset_token_invalid_after_password_change(
+    client: TestClient, db: Session
+) -> None:
+    user, password = _create_user(db)
+    token = generate_password_reset_token(
+        email=user.email, hashed_password=user.hashed_password
+    )
+    headers = user_authentication_headers(
+        client=client, email=user.email, password=password
+    )
+    new_password = random_lower_string()
+    r = client.patch(
+        f"{settings.API_V1_STR}/users/me/password",
+        headers=headers,
+        json={"current_password": password, "new_password": new_password},
+    )
+    assert r.status_code == 200
+
+    assert _reset(client, token, random_lower_string()) == 400
+    db.refresh(user)
+    assert verify_password(new_password, user.hashed_password)[0]
+
+
+def test_reset_token_rejected_as_access_token(client: TestClient, db: Session) -> None:
+    user, _ = _create_user(db)
+    token = generate_password_reset_token(
+        email=user.email, hashed_password=user.hashed_password
+    )
+    r = client.get(
+        f"{settings.API_V1_STR}/users/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert r.status_code == 403
+
+
+def test_access_token_rejected_as_reset_token(client: TestClient, db: Session) -> None:
+    user, _ = _create_user(db)
+    token = create_access_token(user.email, expires_delta=timedelta(minutes=5))
+    assert _reset(client, token, random_lower_string()) == 400
+
+
+def test_access_token_requires_type_claim(client: TestClient, db: Session) -> None:
+    user, _ = _create_user(db)
+    # Signed with the login key, so only the type check can reject these.
+    exp = datetime.now(UTC) + timedelta(minutes=5)
+    for extra in ({}, {"type": security.RESET_TOKEN_TYPE}):
+        token = jwt.encode(
+            {"exp": exp, "sub": str(user.id), **extra},
+            settings.SECRET_KEY,
+            algorithm="HS256",
+        )
+        r = client.get(
+            f"{settings.API_V1_STR}/users/me",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r.status_code == 403
+
+    ok = create_access_token(user.id, expires_delta=timedelta(minutes=5))
+    r = client.get(
+        f"{settings.API_V1_STR}/users/me", headers={"Authorization": f"Bearer {ok}"}
+    )
+    assert r.status_code == 200
+
+
+def test_reset_token_claims_enforced(client: TestClient, db: Session) -> None:
+    # Signed with the correct derived key and a valid fingerprint; only the
+    # claim under test is wrong.
+    user, _ = _create_user(db)
+    bad_tokens = [
+        _forge_reset_token(user, aud="other"),
+        _forge_reset_token(user, aud=None),
+        _forge_reset_token(user, typ="access"),
+        _forge_reset_token(user, typ=None),
+        _forge_reset_token(user, pwd=None),
+        _forge_reset_token(user, pwd="0" * 32),
+        _forge_reset_token(user, exp=datetime.now(UTC) - timedelta(seconds=1)),
+    ]
+    for token in bad_tokens:
+        assert _reset(client, token, random_lower_string()) == 400
+
+
+def test_reset_token_signed_with_login_key_rejected(
+    client: TestClient, db: Session
+) -> None:
+    user, _ = _create_user(db)
+    now = datetime.now(UTC)
+    token = jwt.encode(
+        {
+            "exp": now + timedelta(hours=1),
+            "sub": user.email,
+            "typ": security.RESET_TOKEN_TYPE,
+            "aud": security.RESET_TOKEN_AUDIENCE,
+            "pwd": password_fingerprint(user.hashed_password),
+        },
+        settings.SECRET_KEY,
+        algorithm="HS256",
+    )
+    assert _reset(client, token, random_lower_string()) == 400
+
+
+def test_reset_token_has_no_password_hash(db: Session) -> None:
+    user, _ = _create_user(db)
+    token = generate_password_reset_token(
+        email=user.email, hashed_password=user.hashed_password
+    )
+    claims = jwt.decode(token, options={"verify_signature": False}, audience=None)
+    assert user.hashed_password not in str(claims)
+
+
+def test_reset_token_default_lifetime_is_short() -> None:
+    assert settings.EMAIL_RESET_TOKEN_EXPIRE_HOURS <= 1

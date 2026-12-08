@@ -101,24 +101,46 @@ def generate_new_account_email(
     return EmailData(html_content=html_content, subject=subject)
 
 
-def generate_password_reset_token(email: str) -> str:
+def generate_password_reset_token(email: str, hashed_password: str) -> str:
+    """
+    Reset token bound to the user's current password hash: any password change
+    (including a reset) invalidates it.
+    """
     delta = timedelta(hours=settings.EMAIL_RESET_TOKEN_EXPIRE_HOURS)
     now = datetime.now(UTC)
     expires = now + delta
     exp = expires.timestamp()
     encoded_jwt = jwt.encode(
-        {"exp": exp, "nbf": now, "sub": email},
-        settings.SECRET_KEY,
+        {
+            "exp": exp,
+            "nbf": now,
+            "sub": email,
+            "typ": security.RESET_TOKEN_TYPE,
+            "aud": security.RESET_TOKEN_AUDIENCE,
+            "pwd": security.password_fingerprint(hashed_password),
+        },
+        security.derive_reset_key(),
         algorithm=security.ALGORITHM,
     )
     return encoded_jwt
 
 
-def verify_password_reset_token(token: str) -> str | None:
+def verify_password_reset_token(token: str) -> tuple[str, str] | None:
+    """Return (email, password fingerprint) for a valid reset token."""
     try:
         decoded_token = jwt.decode(
-            token, settings.SECRET_KEY, algorithms=[security.ALGORITHM]
+            token,
+            security.derive_reset_key(),
+            algorithms=[security.ALGORITHM],
+            audience=security.RESET_TOKEN_AUDIENCE,
+            options={"require": ["exp", "sub", "aud"]},
         )
-        return str(decoded_token["sub"])
+        if decoded_token.get("typ") != security.RESET_TOKEN_TYPE:
+            return None
+        sub = decoded_token["sub"]
+        pwd = decoded_token.get("pwd")
+        if not isinstance(sub, str) or not isinstance(pwd, str):
+            return None
+        return sub, pwd
     except InvalidTokenError:
         return None
