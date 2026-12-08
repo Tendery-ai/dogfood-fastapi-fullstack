@@ -112,6 +112,44 @@ test.describe("Items management", () => {
       ).toBeVisible()
       await expect(page.getByText(itemTitle)).not.toBeVisible()
     })
+
+    test("Archive hides an item, Show archived reveals it, Restore brings it back", async ({
+      page,
+    }) => {
+      const itemRow = () => page.getByRole("row").filter({ hasText: itemTitle })
+
+      await itemRow().getByRole("button").last().click()
+      await page.getByRole("menuitem", { name: "Archive Item" }).click()
+      await expect(
+        page.getByText("The item was archived successfully"),
+      ).toBeVisible()
+      await expect(page.getByText(itemTitle)).not.toBeVisible()
+
+      await page.getByLabel("Show archived").click()
+      await expect(itemRow()).toBeVisible()
+      await expect(itemRow().getByText("Archived")).toBeVisible()
+
+      await itemRow().getByRole("button").last().click()
+      await expect(
+        page.getByRole("menuitem", { name: "Edit Item" }),
+      ).not.toBeVisible()
+      await page.getByRole("menuitem", { name: "Restore Item" }).click()
+      await expect(
+        page.getByText("The item was restored successfully"),
+      ).toBeVisible()
+
+      await page.getByLabel("Show archived").click()
+      await expect(itemRow()).toBeVisible()
+      await expect(itemRow().getByText("Archived")).not.toBeVisible()
+    })
+
+    test("Transfer is not offered to regular users", async ({ page }) => {
+      const itemRow = page.getByRole("row").filter({ hasText: itemTitle })
+      await itemRow.getByRole("button").last().click()
+      await expect(
+        page.getByRole("menuitem", { name: "Transfer Item" }),
+      ).not.toBeVisible()
+    })
   })
 })
 
